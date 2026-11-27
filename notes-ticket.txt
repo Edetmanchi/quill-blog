@@ -1,18 +1,18 @@
-BLOG-212  Wrong articles showing after switching categories
+Race conditions & no cancellation: hooks/useArticles.ts fired a fetch on every category change without cancelling older in-flight requests and dumped responses into a single shared state. If Engineering took 2.4s and Design took 350ms, Engineering arrived last and overwrote Design's articles—combining the response's count (4) with the active tab's label ("4 articles in Design").
 
-Reported by: support (3 tickets this week)
-Env: production, quill-blog
+Broken stale check: Last sprint's data.category !== category check compared the response against that specific effect's category variable rather than the latest selected category, so it never caught stale responses.
 
-What readers see:
-- click Engineering (4 posts), then quickly click Design (10 posts)
-- Design list shows up with 10 posts
-- a second or two later it flips to "4 articles in Design"
-  and the cards are all Engineering posts
-- Design tab is still highlighted and its badge still says 10
-- the Quick reads sidebar sometimes disagrees with the main list
-- going back to a tab you already visited can flip it too
+Duplicate requests & cache flips:
 
-Happens more on slow connections / mobile.
+QuickReads called useArticles() independently, firing 2 requests per click and causing sidebar/main-list mismatches.
+
+A hand-rolled cache in lib/api.ts didn't clear loading state properly when revisiting tabs and still let slow in-flight requests overwrite cached views.
+
+Initial load defaulted to "all" before applying URL/localStorage category params (e.g., culture), letting "all" land last.
+
+Build & Sentry config blockers: An incompatible Next.js 15 / Sentry v9 instrumentation-client.ts file broke next build on Next 14.2 + @sentry/nextjs 8.55, invalid/hardcoded Sentry server/edge options needed cleanup, and missing .env.local Sentry DSN values prevented client warnings from sending.
+
+Happens more on slow connections / mobilae.
 Can't reproduce every time on office wifi.
 
 Someone added a "stale response" check in hooks/useArticles.ts
@@ -24,3 +24,178 @@ Sentry: look for "Article list does not match selected category"
 Constraints:
 - don't touch the /api/articles response shape, mobile app uses it too
 - needs a preview deploy on Vercel before merge
+
+
+================================================================
+BLOG-212  FIX NOTES (reference)
+================================================================
+
+ROOT CAUSE
+----------
+hooks/useArticles.ts started a fetch on every category change and wrote
+whatever came back into one shared useState, with no cancellation.
+Responses come back in the order the server finishes them, not the
+order they were requested:
+
+    t=0     click Engineering -> GET ?category=engineering  (2400ms)
+    t=100   click Design      -> GET ?category=design       (350ms)
+    t=450   design arrives       -> list = 10 Design posts       (correct)
+    t=2400  engineering arrives  -> list = 4 Engineering posts   (WRONG)
+            header renders count from the response (4) but label from
+            the selected tab (Design) -> "4 articles in Design"
+
+Why the "stale response" check from last sprint didn't help:
+
+    getArticles(category).then((data) => {
+      if (data.category !== category) return;   // <- never true
+
+`category` here is the value captured by THAT effect run, i.e. the
+category that request was made for. The API echoes the requested
+category back, so data.category always equals it. To be stale-safe it
+would have had to compare with the *latest* selection (latest.current),
+or be cancelled in the effect cleanup.
+
+Other contributing bugs:
+- QuickReads called useArticles() itself -> 2 requests per click, 2
+  independent races -> sidebar disagreed with the main list.
+- lib/api.ts hand-rolled cache: revisiting a tab showed cached data but
+  never cleared `loading`, and the in-flight slow request could still
+  overwrite it ("going back to a tab flips it").
+- Page load race: state starts at "all" (900ms), then the URL/
+  localStorage effect switches to e.g. culture (250ms); "all" lands last
+  -> "33 articles in Culture".
+- An error from an old request showed on the new tab.
+- checkCategoryMismatch (Sentry) ran AFTER the wrong data was set, so it
+  reported the bug but never prevented it. Kept as a safety net.
+
+
+STEP 1 - FIX THE SETUP ERRORS (app wouldn't start/build)
+---------------------------------------------------------
+2. Deleted instrumentation-client.ts. It's Sentry v9+/Next 15.3 wizard
+   output; on Next 14.2 + @sentry/nextjs 8.55 it is never loaded and
+   `dataCollection` / `captureRouterTransitionStart` don't exist
+   (tsc errors -> `next build` failed). sentry.client.config.ts is the
+   client config that Next 14 actually uses.
+3. sentry.server.config.ts / sentry.edge.config.ts: removed the invalid
+   `dataCollection` option and the hardcoded DSN; they now read
+   NEXT_PUBLIC_SENTRY_DSN like the client config does.
+4. Created .env.local (gitignored, never committed) with
+   NEXT_PUBLIC_SENTRY_DSN, SENTRY_ORG=knnox,
+   SENTRY_PROJECT=javascript-nextjs, ARTICLES_LATENCY=on.
+   Without the DSN the client Sentry config is disabled and the
+   "Article list does not match selected category" warning never sends.
+   Add SENTRY_AUTH_TOKEN (and the same vars in Vercel) for source maps.
+
+
+STEP 2 - REPRODUCE (before touching the data layer)
+---------------------------------------------------
+Manual, in Chrome:
+  DevTools > Network > throttling "Fast 3G" (or "Slow 3G")
+  click Engineering, then within ~1s click Design, wait 3s
+  -> "4 articles in Design", Engineering cards, Design tab highlighted.
+  In the Network panel you see the engineering request finish LAST.
+  Server-side delays live in app/api/articles/route.ts (latency map);
+  ARTICLES_LATENCY=off disables them.
+
+Automated (headless Chrome via puppeteer-core, run against the app):
+  Before fix: 0/8 checks pass, 4 Sentry mismatch warnings sent,
+  2 requests per click, "/?category=culture" shows 33 mixed articles.
+
+
+STEP 3 - COMPETING SOLUTIONS CONSIDERED
+---------------------------------------
+a) Fix the guard: compare with latest.current instead of `category`.
+   + 1-line change.  - still 2 requests per click, still no
+   cancellation, cache flip bug stays, easy to break again.
+b) AbortController in the effect cleanup (abort previous fetch).
+   + correct, no deps.  - every component re-implements it, QuickReads
+   still double-fetches, still hand-rolling cache/loading/error state.
+c) Request counter / id ref (ignore if id !== latestId).
+   Same trade-offs as (b) but doesn't free the network.
+d) Global store (Redux/Zustand) with a "currentRequestId".
+   Fixes sharing, but is a lot of boilerplate and still needs (b)/(c).
+e) SWR. Keyed cache, dedupes, solves it too. No built-in AbortSignal
+   to the fetcher, smaller devtools/ecosystem.
+f) TanStack Query  <- CHOSEN
+   + cache keyed by ['articles', category]: a late response can only
+     write into its OWN key, never the one on screen (fixes the race by
+     design, not by a guard)
+   + passes an AbortSignal to queryFn and aborts it when nobody needs
+     that query anymore (cancels superseded requests)
+   + same key in Main list + QuickReads = one request, shared result
+   + replaces the hand-rolled cache, loading and error state
+   + keepPreviousData for a smooth faded transition
+   + no change to the API contract needed
+
+
+STEP 4 - THE REFACTOR
+---------------------
+Installed:   npm i @tanstack/react-query@5.90.2   (only new dependency)
+
+app/providers.tsx (NEW)
+  "use client" component creating one QueryClient (in useState so it's
+  stable) with defaults: staleTime 60s, refetchOnWindowFocus false,
+  retry 1. Wraps children in <QueryClientProvider>.
+
+app/layout.tsx
+  Wrapped Header/main/Footer in <Providers>.
+
+lib/api.ts
+  Removed the module-level cache + getCached().
+  getArticles(category, signal?) now passes the AbortSignal to fetch,
+  encodes the slug and returns a typed ArticlesResponse.
+  Same endpoint, same response shape {category, count, articles}.
+
+hooks/useArticles.ts (rewritten, same return shape so pages didn't change)
+  useQuery({
+    queryKey: ['articles', category],
+    queryFn: ({ signal }) => getArticles(category, signal),
+    placeholderData: keepPreviousData,
+  })
+  loading = isPending || isPlaceholderData
+     (placeholder data = previous category's list, so the header shows
+      "Loading Design..." instead of a wrong count while it's faded)
+  error   = only the CURRENT key's error
+  checkCategoryMismatch() now runs in a useEffect only on real
+  (non-placeholder) data for the current key -> should never fire.
+
+components/QuickReads.tsx
+  Unchanged logic (still calls useArticles), but since it now shares the
+  query key it shares the request + result. Added a fade while loading
+  so it never shows the previous category's picks at full opacity.
+
+Not changed: app/api/articles/route.ts, data/*, CategoryTabs (badge
+counts in data/categories.ts were verified correct: 33/4/10/6/8/5).
+
+
+STEP 5 - VERIFICATION
+---------------------
+- npx tsc --noEmit            -> clean (was 4 errors)
+- npx next lint               -> no warnings or errors
+- npm run build               -> compiled successfully, no warnings
+- API contract: keys [category, count, articles]; unknown slug -> 400;
+  /articles/<slug> 200; missing article 404.
+- Headless Chrome race test, 8 checks each run:
+    1 Engineering -> Design         shows "10 articles in Design", all design cards
+    2 Quick reads matches Design   (top 3 shortest Design posts)
+    3 DevOps -> Culture -> Product  shows Product (6)
+    4 Quick reads matches Product
+    5 revisit Design with Engineering in flight -> stays Design
+    6 open /?category=culture directly -> "5 articles in Culture"
+    7 exactly 1 request per selection (was 2)
+    8 0 Sentry mismatch warnings sent
+  Results:
+    original code, dev            0/8  (4 Sentry warnings, 0 aborted)
+    fixed, dev                    8/8
+    fixed, dev, Fast 3G           8/8  (5 superseded requests aborted)
+    fixed, prod build             8/8
+    fixed, prod build, Fast 3G    8/8
+    fixed, prod, ARTICLES_LATENCY=off + Fast 3G   8/8
+
+In Sentry after deploying: the "Article list does not match selected
+category" issue should stop receiving new events. Mark it "Resolved in
+next release".
+
+Remaining for the ticket: Vercel preview deploy before merge (add the
+SENTRY_* / NEXT_PUBLIC_SENTRY_DSN env vars in the Vercel project).
+Nothing has been committed.

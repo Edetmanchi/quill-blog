@@ -16,7 +16,7 @@ export default function QuickReads({ category, label }: { category: string; labe
       {loading && !quick.length ? (
         <p className="text-sm text-gray-400">Loading…</p>
       ) : (
-        <ol className="space-y-4">
+        <ol className={"space-y-4 transition-opacity " + (loading ? "opacity-50" : "opacity-100")}>
           {quick.map((a, i) => (
             <li key={a.id} className="flex gap-3">
               <span className="text-2xl font-bold text-rust/30 leading-none">{i + 1}</span>
