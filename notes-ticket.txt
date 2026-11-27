@@ -1,3 +1,7 @@
+I will diagnose and fix a reproducible race condition in an existing Next.js blog platform where a slower API response from an earlier category selection can overwrite the results of the reader's most recent selection. Using Sentry, controlled network-delay testing and TanStack Query, I will investigate competing solutions, re-engineer the article data-fetching layer and validate that the application consistently displays the correct articles without changing the existing API contract.
+
+
+
 Race conditions & no cancellation: hooks/useArticles.ts fired a fetch on every category change without cancelling older in-flight requests and dumped responses into a single shared state. If Engineering took 2.4s and Design took 350ms, Engineering arrived last and overwrote Design's articles—combining the response's count (4) with the active tab's label ("4 articles in Design").
 
 Broken stale check: Last sprint's data.category !== category check compared the response against that specific effect's category variable rather than the latest selected category, so it never caught stale responses.
