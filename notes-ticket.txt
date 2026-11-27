@@ -1,0 +1,26 @@
+BLOG-212  Wrong articles showing after switching categories
+
+Reported by: support (3 tickets this week)
+Env: production, quill-blog
+
+What readers see:
+- click Engineering (4 posts), then quickly click Design (10 posts)
+- Design list shows up with 10 posts
+- a second or two later it flips to "4 articles in Design"
+  and the cards are all Engineering posts
+- Design tab is still highlighted and its badge still says 10
+- the Quick reads sidebar sometimes disagrees with the main list
+- going back to a tab you already visited can flip it too
+
+Happens more on slow connections / mobile.
+Can't reproduce every time on office wifi.
+
+Someone added a "stale response" check in hooks/useArticles.ts
+last sprint, didn't help.
+
+Sentry: look for "Article list does not match selected category"
+(warning, tagged selected_category / response_category)
+
+Constraints:
+- don't touch the /api/articles response shape, mobile app uses it too
+- needs a preview deploy on Vercel before merge
